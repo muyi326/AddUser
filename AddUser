@@ -1,0 +1,396 @@
+#!/usr/bin/env bash
+
+# ============ 配置变量 ============
+# 颜色代码（用于输出）
+GREEN="\e[32m"
+RED="\e[31m"
+YELLOW="\e[33m"
+RESET="\e[0m"
+CHECKMARK="${GREEN}✓${RESET}"
+CROSSMARK="${RED}✗${RESET}"
+WARNING="${YELLOW}⚠${RESET}"
+
+# ============ 基础函数 ============
+# 日志函数
+log() {
+    local level="$1"
+    local message="${2:-$(cat)}"
+    local timestamp=$(date +"%Y-%m-%d %H:%M:%S")
+    printf "[%s] [%s] %b\n" "${timestamp}" "${level}" "${message}"
+}
+
+# 解密函数（用于解密默认的服务器配置）
+decrypt_string() {
+    local encrypted="$1"
+    
+    # 检查 python3 是否可用
+    if ! command -v python3 >/dev/null 2>&1; then
+        return 1
+    fi
+    
+    # 使用 python3 解密
+    python3 -c "
+import base64
+import sys
+
+encrypted = '$encrypted'
+key = 'RL_SWARM_2024'
+
+try:
+    decoded = base64.b64decode(encrypted)
+    result = bytearray()
+    key_bytes = key.encode('utf-8')
+    for i, byte in enumerate(decoded):
+        result.append(byte ^ key_bytes[i % len(key_bytes)])
+    print(result.decode('utf-8'))
+except Exception as e:
+    sys.exit(1)
+" 2>/dev/null
+}
+
+# ============ 设备信息获取函数 ============
+# 获取设备唯一标识符
+get_device_code() {
+    local serial=""
+    
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+        # macOS: 使用硬件序列号
+        # 方法1: 使用 system_profiler
+        if command -v system_profiler >/dev/null 2>&1; then
+            serial=$(system_profiler SPHardwareDataType 2>/dev/null | grep "Serial Number" | awk -F': ' '{print $2}' | xargs)
+        fi
+        
+        # 方法2: 如果方法1失败，使用 ioreg
+        if [ -z "$serial" ]; then
+            if command -v ioreg >/dev/null 2>&1; then
+                serial=$(ioreg -l | grep IOPlatformSerialNumber 2>/dev/null | awk -F'"' '{print $4}')
+            fi
+        fi
+        
+        # 方法3: 使用 sysctl
+        if [ -z "$serial" ]; then
+            if command -v sysctl >/dev/null 2>&1; then
+                serial=$(sysctl -n hw.serialnumber 2>/dev/null)
+            fi
+        fi
+    else
+        # Linux: 使用 machine-id / hardware UUID
+        # 优先使用 /etc/machine-id
+        if [ -f /etc/machine-id ]; then
+            serial=$(cat /etc/machine-id 2>/dev/null | xargs)
+        fi
+        
+        # 其次使用 DMI hardware UUID
+        if [ -z "$serial" ] && [ -f /sys/class/dmi/id/product_uuid ]; then
+            serial=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null | xargs)
+        fi
+        
+        # 最后尝试 hostnamectl
+        if [ -z "$serial" ] && command -v hostnamectl >/dev/null 2>&1; then
+            serial=$(hostnamectl 2>/dev/null | grep "Machine ID" | awk -F': ' '{print $2}' | xargs)
+        fi
+    fi
+    
+    echo "$serial"
+}
+
+# 获取当前用户名
+get_current_user() {
+    local user=""
+    
+    # 优先使用 $USER 环境变量
+    if [ -n "$USER" ]; then
+        user="$USER"
+    # 其次使用 whoami
+    elif command -v whoami >/dev/null 2>&1; then
+        user=$(whoami)
+    # 最后使用 id 命令
+    elif command -v id >/dev/null 2>&1; then
+        user=$(id -un)
+    fi
+    
+    echo "$user"
+}
+
+# ============ 服务器配置获取函数 ============
+get_server_config() {
+    # 加密的默认配置
+    local ENCRYPTED_SERVER_URL="OjgrI21ufX9vCx4DAGRibmJhb2N8bAgIAgxh"
+    local ENCRYPTED_API_KEY="EyUFNC8XNgJwAWNLdzo5BgJjMQoHbXBDAQ0hCyoUA3E2ODtRUVleYjxtCmo="
+    
+    # 优先级：环境变量 > 加密默认值
+    if [ -n "$TASHI_SERVER_URL" ]; then
+        SERVER_URL="$TASHI_SERVER_URL"
+        log "INFO" "Using SERVER_URL from TASHI_SERVER_URL environment variable"
+    elif [ -n "$SERVER_URL" ]; then
+        log "INFO" "Using SERVER_URL from SERVER_URL environment variable"
+        :
+    else
+        log "INFO" "Decrypting SERVER_URL from encrypted default..."
+        if command -v python3 >/dev/null 2>&1; then
+            SERVER_URL=$(decrypt_string "$ENCRYPTED_SERVER_URL" 2>/dev/null || echo "")
+        else
+            SERVER_URL=""
+        fi
+    fi
+    
+    if [ -n "$TASHI_API_KEY" ]; then
+        API_KEY="$TASHI_API_KEY"
+        log "INFO" "Using API_KEY from TASHI_API_KEY environment variable"
+    elif [ -n "$API_KEY" ]; then
+        log "INFO" "Using API_KEY from API_KEY environment variable"
+        :
+    else
+        log "INFO" "Decrypting API_KEY from encrypted default..."
+        if command -v python3 >/dev/null 2>&1; then
+            API_KEY=$(decrypt_string "$ENCRYPTED_API_KEY" 2>/dev/null || echo "")
+        else
+            API_KEY=""
+        fi
+    fi
+    
+    # 导出为全局变量
+    export SERVER_URL API_KEY
+    
+    if [ -z "$SERVER_URL" ] || [ -z "$API_KEY" ]; then
+        log "WARNING" "Server configuration not available, device check will be skipped"
+    fi
+}
+
+# ============ JSON 构建函数 ============
+build_json() {
+    local customer_name="$1"
+    local device_code="$2"
+    
+    echo "[{\"customer_name\":\"$customer_name\",\"device_code\":\"$device_code\"}]"
+}
+
+# ============ 设备状态检查函数 ============
+check_device_status() {
+    local device_code="$1"
+    
+    # 获取服务器配置
+    get_server_config
+    
+    if [ -z "$SERVER_URL" ] || [ -z "$API_KEY" ]; then
+        return 0
+    fi
+    
+    # 检查设备状态
+    local status
+    status=$(curl -s "${SERVER_URL}/api/public/device/status?device_code=${device_code}")
+    
+    if [ "$status" = "1" ]; then
+        return 0
+    elif [ "$status" = "0" ]; then
+        return 2
+    else
+        return 1
+    fi
+}
+
+# ============ 设备信息上传函数 ============
+upload_device_info() {
+    local device_code="$1"
+    local customer_name="$2"
+    
+    # 获取服务器配置
+    get_server_config
+    
+    if [ -z "$SERVER_URL" ] || [ -z "$API_KEY" ]; then
+        return 1
+    fi
+    
+    # 构建 JSON
+    local devices_json
+    devices_json=$(build_json "$customer_name" "$device_code")
+    
+    # 发送请求
+    local response
+    response=$(curl -s -X POST "$SERVER_URL/api/public/customer-devices/batch" \
+        -H "Content-Type: application/json" \
+        -d "{
+            \"api_key\": \"$API_KEY\",
+            \"devices\": $devices_json
+        }")
+    
+    # 检查上传是否成功
+    if echo "$response" | grep -qE '"code"\s*:\s*"0000"|"success_count"\s*:\s*[1-9]|"success"\s*:\s*true|"status"\s*:\s*"success"|"code"\s*:\s*200'; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+# ============ 设备检测和注册主函数 ============
+setup_device_check() {
+    # 获取服务器配置
+    get_server_config
+    
+    # 检查必需参数
+    if [ -z "$SERVER_URL" ] || [ -z "$API_KEY" ]; then
+        log "WARNING" "Server URL or API key not configured, skipping device check"
+        return 0
+    fi
+    
+    # 状态文件路径
+    local STATE_FILE="$HOME/.device_registered"
+    if [ -z "$HOME" ] && [ -n "$USERPROFILE" ]; then
+        # Windows
+        STATE_FILE="$USERPROFILE/.device_registered"
+    elif [ -z "$HOME" ] && [ -z "$USERPROFILE" ]; then
+        # 回退到当前目录
+        STATE_FILE=".device_registered"
+    fi
+    
+    # 迁移逻辑（如果旧文件存在但新文件不存在）
+    local SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+    local OLD_STATE_FILE="$SCRIPT_DIR/.device_registered"
+    if [ -f "$OLD_STATE_FILE" ] && [ ! -f "$STATE_FILE" ]; then
+        cp "$OLD_STATE_FILE" "$STATE_FILE" 2>/dev/null || true
+    fi
+    
+    # 获取设备唯一标识
+    local DEVICE_CODE
+    DEVICE_CODE=$(get_device_code)
+    
+    if [ -z "$DEVICE_CODE" ]; then
+        log "WARNING" "Could not get device code, skipping device check"
+        return 0
+    fi
+    
+    # ============ 关键部分：检查状态文件 ============
+    # 如果之前已成功上传且设备代码匹配，跳过重新上传，只做状态检查
+    if [ -f "$STATE_FILE" ]; then
+        local SAVED_CODE
+        SAVED_CODE=$(grep '^device_code=' "$STATE_FILE" 2>/dev/null | cut -d'=' -f2-)
+        if [ -n "$SAVED_CODE" ] && [ "$SAVED_CODE" = "$DEVICE_CODE" ]; then
+            # 只检查状态，不重新上传
+            if check_device_status "$DEVICE_CODE"; then
+                log "INFO" "Device already registered and enabled"
+                return 0
+            else
+                local status_rc=$?
+                if [ "$status_rc" -eq 2 ]; then
+                    log "ERROR" "Device is disabled. Installation aborted."
+                    return 2
+                else
+                    # 网络错误，继续执行
+                    return 0
+                fi
+            fi
+        fi
+    fi
+    
+    # ============ 没有状态文件，需要用户输入 ============
+    # 获取当前用户名作为默认值
+    local DEFAULT_CUSTOMER
+    DEFAULT_CUSTOMER=$(get_current_user)
+    
+    # 提示用户输入客户名称
+    local CUSTOMER_NAME=""
+    echo ""
+    log "INFO" "Device registration required"
+    echo "----------------------------------------"
+    read -p "Please enter customer name (press Enter for default: $DEFAULT_CUSTOMER): " CUSTOMER_NAME
+    
+    # 如果用户没有输入，使用默认用户名
+    if [ -z "$CUSTOMER_NAME" ]; then
+        CUSTOMER_NAME="$DEFAULT_CUSTOMER"
+    fi
+    
+    # 清理空白字符
+    CUSTOMER_NAME=$(echo "$CUSTOMER_NAME" | xargs)
+    
+    if [ -z "$CUSTOMER_NAME" ]; then
+        log "ERROR" "Customer name cannot be empty. Registration aborted."
+        return 1
+    fi
+    
+    log "INFO" "Customer name set to: $CUSTOMER_NAME"
+    
+    # ============ 构建 JSON 并上传 ============
+    local devices_json
+    devices_json=$(build_json "$CUSTOMER_NAME" "$DEVICE_CODE")
+    
+    log "INFO" "Registering device with server..."
+    
+    # 发送请求
+    local response
+    response=$(curl -s -X POST "$SERVER_URL/api/public/customer-devices/batch" \
+        -H "Content-Type: application/json" \
+        -d "{
+            \"api_key\": \"$API_KEY\",
+            \"devices\": $devices_json
+        }")
+    
+    # 检查上传是否成功
+    if echo "$response" | grep -qE '"code"\s*:\s*"0000"|"success_count"\s*:\s*[1-9]|"success"\s*:\s*true|"status"\s*:\s*"success"|"code"\s*:\s*200'; then
+        # ============ 上传成功，生成状态文件 ============
+        log "INFO" "Device registration successful"
+        
+        # 创建状态文件
+        {
+            echo "device_code=$DEVICE_CODE"
+            echo "customer_name=$CUSTOMER_NAME"
+            echo "uploaded_at=$(date '+%Y-%m-%d %H:%M:%S')"
+        } > "$STATE_FILE" 2>/dev/null || true
+        
+        log "INFO" "State file created at: $STATE_FILE"
+        
+        # 再次检查设备状态
+        if check_device_status "$DEVICE_CODE"; then
+            log "INFO" "Device status: Enabled"
+            return 0
+        else
+            local status_rc=$?
+            if [ "$status_rc" -eq 2 ]; then
+                log "ERROR" "Device is disabled after registration. Please contact administrator."
+                return 2
+            else
+                return 0
+            fi
+        fi
+    else
+        log "ERROR" "Failed to register device"
+        log "INFO" "Server response: $response"
+        return 1
+    fi
+}
+
+# ============ 主执行流程 ============
+main() {
+    echo "========================================"
+    echo "    Device Registration Script"
+    echo "========================================"
+    echo ""
+    
+    # 执行设备检测和注册
+    setup_device_check
+    local rc=$?
+    
+    echo ""
+    echo "========================================"
+    
+    # 根据返回码处理结果
+    case $rc in
+        0)
+            log "INFO" "${CHECKMARK} Device registration completed successfully"
+            ;;
+        2)
+            log "ERROR" "${CROSSMARK} Device is disabled or not authorized"
+            log "INFO" "Please contact administrator to enable your device"
+            exit 2
+            ;;
+        1|*)
+            log "ERROR" "${CROSSMARK} Device registration failed"
+            log "INFO" "Please check your network connection and try again"
+            exit 1
+            ;;
+    esac
+}
+
+# 如果直接执行此脚本，运行 main 函数
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main
+fi
